@@ -321,6 +321,40 @@ async function handleUnsubscribe(request, env) {
   );
 }
 
+async function readPublicBody(request) {
+  const reader = request.body?.getReader();
+  if (!reader) throw new Error('empty');
+  let size = 0;
+  const chunks = [];
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) { await reader.cancel(); throw new Error('oversized'); }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+async function verifyChallenge(request, env, payload, action) {
+  if (!env.TURNSTILE_SECRET_KEY) return reject(503, 'the security check is temporarily unavailable');
+  if (typeof payload.token !== 'string' || !payload.token || payload.token.length > 2048) return reject(400, 'please complete the security check');
+  try {
+    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({secret: env.TURNSTILE_SECRET_KEY, response: payload.token, remoteip: request.headers.get('CF-Connecting-IP') || undefined}),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return reject(503, 'the security check is temporarily unavailable');
+    const result = await response.json();
+    if (result.success !== true || result.action !== action || !['fraeno.com','www.fraeno.com'].includes(result.hostname)) return reject(400, 'the security check expired or failed; please retry');
+    return null;
+  } catch { return reject(503, 'the security check is temporarily unavailable'); }
+}
+
 export default {
   async fetch(request, env) {
     const pathname = new URL(request.url).pathname;
@@ -357,6 +391,10 @@ export default {
     if (!ALLOWED_ORIGINS.has(origin)) {
       return reject(403, "the request origin is not the Fraeno site");
     }
+    if (!['/api/contact', '/api/waitlist'].includes(pathname)) return reject(404, 'not found');
+    try {
+      if (!(await env.PUBLIC_FORM_LIMIT.limit({key: request.headers.get('CF-Connecting-IP') || 'unknown'})).success) return reject(429, 'please wait a minute before trying again');
+    } catch { return reject(503, 'the form is temporarily unavailable'); }
     const length = Number(request.headers.get("Content-Length") || "0");
     if (length > MAX_BODY_BYTES) {
       return reject(413, "the request body is too large");
@@ -364,8 +402,9 @@ export default {
 
     let payload;
     try {
-      payload = await request.json();
-    } catch {
+      payload = await readPublicBody(request);
+    } catch (error) {
+      if (error.message === "oversized") return reject(413, "the request body is too large");
       return reject(400, "the request body must be JSON");
     }
     if (typeof payload !== "object" || payload === null) {
@@ -379,6 +418,9 @@ export default {
     if (!Number.isFinite(dwell) || dwell < MINIMUM_DWELL_MS) {
       return reject(400, "the submission failed validation");
     }
+
+    const challengeError = await verifyChallenge(request, env, payload, pathname === "/api/waitlist" ? "waitlist" : "contact");
+    if (challengeError) return challengeError;
 
     if (pathname === "/api/waitlist") {
       if (typeof payload.email !== "string") {
@@ -433,6 +475,7 @@ export default {
       encodeURIComponent(key) +
       "&t=" +
       encodeURIComponent(unsubscribeToken);
+    const confirmationDue = !existing?.confirmation_attempted_at || Date.now() - Date.parse(existing.confirmation_attempted_at) >= 86400000;
     await env.CONTACTS.put(
       key,
       JSON.stringify({
@@ -440,6 +483,7 @@ export default {
         name,
         email,
         company,
+        confirmation_attempted_at: confirmationDue ? new Date().toISOString() : existing.confirmation_attempted_at,
         unsubscribe_token: unsubscribeToken,
         updates: wantsUpdates || (existing ? existing.updates === true : false),
         last_message: message,
@@ -448,7 +492,7 @@ export default {
         last_seen: new Date().toISOString(),
       })
     );
-    try {
+    if (confirmationDue) try {
       const confirmationBody =
         emailParagraph("Hi there,") +
         emailParagraph(

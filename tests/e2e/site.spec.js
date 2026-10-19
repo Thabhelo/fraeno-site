@@ -53,3 +53,26 @@ test("shows the complete protected admin sign-in surface", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Forgot password?" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Back to Home" })).toBeVisible();
 });
+
+test('access check failures preserve the message and allow a successful retry', async ({page}) => {
+  await page.addInitScript(() => {
+    window.turnstile = {render:()=> 'contact-widget', getResponse:()=> 'fixture-token', reset:()=>{}};
+  });
+  let calls=0;
+  await page.route('**/api/contact',async route=>{
+    expect(route.request().postDataJSON().token).toBe('fixture-token');
+    calls++;
+    await route.fulfill({status:calls===1?400:200,contentType:'application/json',body:JSON.stringify(calls===1?{ok:false,reason:'please retry'}:{ok:true})});
+  });
+  await page.goto('/#access');
+  const dialog=page.getByRole('dialog',{name:'Request access'});
+  await dialog.getByLabel('Name',{exact:true}).fill('Website test');
+  await dialog.locator('[name="email"]').fill('visitor@example.com');
+  await dialog.locator('[name="message"]').fill('Please tell me more about the product.');
+  await dialog.locator('button[type="submit"]').click();
+  await expect(dialog.locator('[data-contact-status]')).toContainText('please retry');
+  await expect(dialog.locator('[name="message"]')).toHaveValue('Please tell me more about the product.');
+  await dialog.locator('button[type="submit"]').click();
+  await expect(dialog.locator('[data-contact-status]')).toContainText('Request sent');
+  expect(calls).toBe(2);
+});

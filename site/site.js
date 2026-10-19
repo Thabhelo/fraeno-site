@@ -296,6 +296,34 @@ configureSectionVideo();
 configureActionVideo();
 onScroll();
 
+const formChecks = new Map();
+let checkScript;
+function loadCheck() {
+  if (window.turnstile) return Promise.resolve();
+  if (!checkScript) checkScript = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    script.async = true;
+    script.onload = resolve;
+    script.onerror = () => { script.remove(); checkScript = null; reject(new Error('security check unavailable')); };
+    document.head.append(script);
+  });
+  return checkScript;
+}
+async function mountCheck(action, status) {
+  const container = document.querySelector(`[data-bot-check="${action}"]`);
+  if (!container || formChecks.has(action)) return;
+  try { await loadCheck(); } catch { status.textContent = 'The security check could not load. Please reload or email thabhelo@deepubuntu.com.'; return; }
+  if (formChecks.has(action)) return;
+  formChecks.set(action, window.turnstile.render(container, {
+    sitekey: '0x4AAAAAAFay04jPfYzKc-tg', action, size: 'flexible',
+    'error-callback': () => { status.textContent = 'The security check could not load. Please retry or email thabhelo@deepubuntu.com.'; },
+    'expired-callback': () => { status.textContent = 'The security check expired. Please complete it again.'; },
+  }));
+}
+function checkToken(action) { return formChecks.has(action) ? window.turnstile?.getResponse(formChecks.get(action)) : ''; }
+function resetCheck(action) { if (formChecks.has(action)) window.turnstile?.reset(formChecks.get(action)); }
+
 const contactOverlay = document.querySelector("[data-contact-overlay]");
 const contactForm = document.querySelector("[data-contact-form]");
 const contactStatus = document.querySelector("[data-contact-status]");
@@ -305,6 +333,7 @@ function openContact() {
   contactOverlay.hidden = false;
   document.body.style.overflow = "hidden";
   contactOpenedAt = Date.now();
+  mountCheck("contact", contactStatus);
   const first = contactForm.querySelector('input[name="name"]');
   if (first) {
     first.focus();
@@ -350,12 +379,15 @@ if (contactForm) {
     contactStatus.textContent = "";
     contactStatus.className = "contact-status";
     booking.hidden = true;
+    const token = checkToken("contact");
+    if (!token) { mountCheck("contact", contactStatus); contactStatus.textContent = "Please complete the security check before sending."; return; }
     submit.disabled = true;
     try {
       const response = await fetch("/api/contact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          token,
           name: fields.get("name"),
           email: fields.get("email"),
           github: fields.get("github"),
@@ -385,6 +417,7 @@ if (contactForm) {
         "The request failed to send. You can also email thabhelo@deepubuntu.com.";
       contactStatus.className = "contact-status is-error";
     } finally {
+      resetCheck("contact");
       submit.disabled = false;
     }
   });
@@ -395,6 +428,7 @@ const physicsWaitlistStatus = document.querySelector("[data-physics-waitlist-sta
 const physicsWaitlistOpenedAt = Date.now();
 
 if (physicsWaitlist) {
+  physicsWaitlist.addEventListener("focusin", () => mountCheck("waitlist", physicsWaitlistStatus));
   physicsWaitlist.addEventListener("submit", async (event) => {
     event.preventDefault();
     const emailInput = physicsWaitlist.querySelector('input[name="email"]');
@@ -404,6 +438,8 @@ if (physicsWaitlist) {
       emailInput.reportValidity();
       return;
     }
+    const token = checkToken("waitlist");
+    if (!token) { mountCheck("waitlist", physicsWaitlistStatus); physicsWaitlistStatus.textContent = "Please complete the security check before joining."; return; }
     physicsWaitlistStatus.textContent = "";
     physicsWaitlistStatus.className = "physics-waitlist-status";
     submit.disabled = true;
@@ -412,6 +448,7 @@ if (physicsWaitlist) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          token,
           email: fields.get("email"),
           website: fields.get("website"),
           dwell_ms: Date.now() - physicsWaitlistOpenedAt,
@@ -429,6 +466,7 @@ if (physicsWaitlist) {
         "That did not go through. Please try again or email thabhelo@deepubuntu.com.";
       physicsWaitlistStatus.className = "physics-waitlist-status is-error";
     } finally {
+      resetCheck("waitlist");
       submit.disabled = false;
     }
   });

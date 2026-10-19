@@ -43,6 +43,7 @@ for (const outcome of [201, 401, 429, 500, "timeout", "missing-key"]) {
     const records = new Map();
     const messages = [];
     const env = {
+      TURNSTILE_SECRET_KEY: "test-secret", PUBLIC_FORM_LIMIT: {limit: async()=>({success:true})},
       CONTACTS: {
         async get(key, type) {
           const value = records.get(key);
@@ -61,6 +62,7 @@ for (const outcome of [201, 401, 429, 500, "timeout", "missing-key"]) {
     const errors = [];
     t.mock.method(console, "error", (message) => errors.push(message));
     t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (url.includes("siteverify")) return Response.json({success:true,hostname:"fraeno.com",action:"contact"});
       assert.equal(url, "https://api.brevo.com/v3/smtp/email");
       assert.equal(options.method, "POST");
       assert.equal(options.headers["api-key"], "test-api-key");
@@ -83,10 +85,11 @@ for (const outcome of [201, 401, 429, 500, "timeout", "missing-key"]) {
         message: "Medical robotics",
         updates: true,
         website: "",
-        dwell_ms: 4000,
+        dwell_ms: 4000, token: "test-token",
       }),
     });
 
+    const retry = request.clone();
     const response = await worker.fetch(request, env);
 
     assert.equal(response.status, 200);
@@ -110,6 +113,8 @@ for (const outcome of [201, 401, 429, 500, "timeout", "missing-key"]) {
     assert.equal(stored.name, "Kelvin");
     assert.equal(stored.submissions, 1);
     assert.equal(stored.updates, true);
+    assert.equal((await worker.fetch(retry, env)).status,200);
+    assert.equal(messages.length, outcome === "missing-key" ? 0 : 1);
   });
 
 }
@@ -117,6 +122,7 @@ for (const outcome of [201, 401, 429, 500, "timeout", "missing-key"]) {
 test("physics waitlist stores interest separately without sending email or erasing an access request", async () => {
   const records = new Map();
   const env = {
+    TURNSTILE_SECRET_KEY: "test-secret", PUBLIC_FORM_LIMIT: {limit: async()=>({success:true})},
     CONTACTS: {
       async get(key, type) {
         const value = records.get(key);
@@ -127,12 +133,12 @@ test("physics waitlist stores interest separately without sending email or erasi
   };
   let emailCalls = 0;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => { emailCalls++; throw new Error("unexpected email"); };
+  globalThis.fetch = async (url) => { if(url.includes("siteverify"))return Response.json({success:true,hostname:"fraeno.com",action:"waitlist"}); emailCalls++; throw new Error("unexpected email"); };
   const submit = (email, dwell_ms = 4000) => worker.fetch(
     new Request("https://fraeno.com/api/waitlist", {
       method: "POST",
       headers: { Origin: "https://fraeno.com", "Content-Type": "application/json" },
-      body: JSON.stringify({ email, website: "", dwell_ms }),
+      body: JSON.stringify({ email, website: "", dwell_ms, token:"test-token" }),
     }),
     env
   );
@@ -256,4 +262,23 @@ test("only a valid Firebase admin token can read access requests", async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("public forms reject missing, forged and wrong-action challenges before storage", async t => {
+ const env={TURNSTILE_SECRET_KEY:'secret',PUBLIC_FORM_LIMIT:{limit:async()=>({success:true})},CONTACTS:{get:()=>assert.fail('no storage'),put:()=>assert.fail('no storage')}};
+ const submit=(token='token')=>worker.fetch(new Request('https://fraeno.com/api/waitlist',{method:'POST',headers:{Origin:'https://fraeno.com'},body:JSON.stringify({email:'a@example.com',dwell_ms:4000,token})}),env);
+ assert.equal((await submit('')).status,400);
+ t.mock.method(globalThis,'fetch',async()=>Response.json({success:true,hostname:'fraeno.com',action:'contact'}));
+ assert.equal((await submit()).status,400);
+ globalThis.fetch=async()=>Response.json({success:true,hostname:'wrong.example',action:'waitlist'});
+ assert.equal((await submit()).status,400);
+ globalThis.fetch=async()=>{throw Error('timeout');};
+ assert.equal((await submit()).status,503);
+ env.PUBLIC_FORM_LIMIT.limit=async()=>({success:false});
+ assert.equal((await submit()).status,429);
+});
+test("actual streamed body size is bounded without Content-Length",async()=>{
+ const env={PUBLIC_FORM_LIMIT:{limit:async()=>({success:true})}};
+ const response=await worker.fetch(new Request('https://fraeno.com/api/contact',{method:'POST',headers:{Origin:'https://fraeno.com'},body:'x'.repeat(9000)}),env);
+ assert.equal(response.status,413);
 });
