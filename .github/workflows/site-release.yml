@@ -44,7 +44,8 @@ jobs:
       - run: node --test contact-worker/test/index.test.mjs
       - run: npm ci
       - run: npx playwright install --with-deps chromium webkit
-      - run: npm run test:e2e
+      # Keep browser launches from competing with the 2.5s navigation budget on CI.
+      - run: npm run test:e2e -- --workers=1
 
   deploy:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
